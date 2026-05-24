@@ -1,0 +1,5 @@
+langchain
+langgraph
+docker
+shellcheck-py
+langchain-openai
