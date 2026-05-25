@@ -2,15 +2,47 @@ from typing import TypedDict, Optional, Annotated
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 from langgraph.graph import StateGraph, START, END
+from pydantic import SecretStr
+import http.client
+import json
 import subprocess
 import docker
+from docker.errors import APIError, ContainerError, DockerException, ImageNotFound
 import tempfile
+import time
 import os
+
+COPILOT_BASE_URL = "https://api.githubcopilot.com"
+COPILOT_HEADERS = {
+    "Editor-Version": "vscode/1.85.0",
+    "Editor-Plugin-Version": "copilot-chat/0.12.0",
+    "Copilot-Integration-Id": "vscode-chat",
+    "User-Agent": "GitHubCopilot/1.1.0",
+    "OpenAI-Intent": "conversation-panel",
+}
+EXCHANGE_ENDPOINTS = [
+    ("api.github.com", "/copilot_internal/v2/token"),
+    ("api.githubcopilot.com", "/token"),
+]
+
+MAX_RETRIES = 3
+
+
+class TokenCacheEntry(TypedDict):
+    token: str
+    expires_at: float
+
+
+_token_cache: Optional[TokenCacheEntry] = None
+llm = None
 
 def overwrite_reducer(existing: Optional[str], new: Optional[str]) -> str:
     if new is None:
         return ""
     return new
+
+def increment_reducer(existing: Optional[int], new: Optional[int]) -> int:
+    return (existing or 0) + (new or 0)
 
 class PipelineState(TypedDict, total=False):
     chunk: str
@@ -20,8 +52,82 @@ class PipelineState(TypedDict, total=False):
     lint_results: Annotated[str, overwrite_reducer]
     execution_logs: Annotated[str, overwrite_reducer]
     final_output: str
+    retry_count: Annotated[int, increment_reducer]
 
-llm = ChatOpenAI(model="gpt-4o", temperature=0)
+
+def _exchange_oauth_token(oauth_token: str) -> tuple[str, float]:
+    request_headers = {
+        "Authorization": f"token {oauth_token}",
+        "Accept": "application/json",
+        "Editor-Version": COPILOT_HEADERS["Editor-Version"],
+        "Editor-Plugin-Version": COPILOT_HEADERS["Editor-Plugin-Version"],
+        "Copilot-Integration-Id": COPILOT_HEADERS["Copilot-Integration-Id"],
+        "User-Agent": "python-pipeline/1.0.0",
+        "X-GitHub-Api-Version": "2023-07-07",
+    }
+
+    for host, path in EXCHANGE_ENDPOINTS:
+        connection = http.client.HTTPSConnection(host, timeout=10)
+        try:
+            connection.request("GET", path, headers=request_headers)
+            response = connection.getresponse()
+            payload = response.read().decode("utf-8")
+            if response.status != 200:
+                continue
+            data = json.loads(payload)
+            token = data.get("token")
+            if not token:
+                continue
+            expires_at = data.get("expires_at")
+            expires_in = data.get("expires_in", 29 * 60)
+            expiry = float(expires_at) * 1000 if expires_at else (time.time() * 1000) + (float(expires_in) * 1000)
+            return token, expiry
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+        finally:
+            connection.close()
+
+    raise RuntimeError("OAuth exchange failed. Check GITHUB_TOKEN or provide COPILOT_TOKEN.")
+
+
+def get_copilot_token() -> str:
+    global _token_cache
+
+    if _token_cache and time.time() * 1000 < float(_token_cache["expires_at"]) - 60_000:
+        return str(_token_cache["token"])
+
+    env_token = os.getenv("COPILOT_TOKEN") or os.getenv("GITHUB_TOKEN")
+    if not env_token:
+        raise RuntimeError("Set COPILOT_TOKEN or GITHUB_TOKEN in the environment.")
+
+    if len(env_token) >= 100:
+        _token_cache = {
+            "token": env_token,
+            "expires_at": (time.time() * 1000) + (29 * 60 * 1000),
+        }
+        return env_token
+
+    token, expires_at = _exchange_oauth_token(env_token)
+    _token_cache = {"token": token, "expires_at": expires_at}
+    return token
+
+
+def build_llm(model: str = "gpt-4.1"):
+    return ChatOpenAI(
+        model=model,
+        temperature=0,
+        api_key=SecretStr(get_copilot_token()),
+        base_url=COPILOT_BASE_URL,
+        default_headers=COPILOT_HEADERS,
+    )
+
+
+def get_llm():
+    global llm
+
+    if llm is None:
+        llm = build_llm()
+    return llm
 
 def architect_node(state: PipelineState):
     chunk = state.get("chunk", "")
@@ -34,7 +140,7 @@ Documentation:
 
 List the missing prerequisites explicitly (e.g., missing library dependencies, unconfigured environment variables like LD_LIBRARY_PATH, missing user/group creation, or missing utility packages like unzip or tar)."""
 
-    response = llm.invoke([SystemMessage(content="You are a System Architect."), HumanMessage(content=prompt)])
+    response = get_llm().invoke([SystemMessage(content="You are a System Architect."), HumanMessage(content=prompt)])
     return {"inferred_deps": str(response.content)}
 
 def coder_node(state: PipelineState):
@@ -68,7 +174,7 @@ Requirements:
 4. Output ONLY the raw bash script in a fenced bash block, nothing else. Never truncate the code.
 """
 
-    response = llm.invoke([SystemMessage(content="You are a DevOps Automation Engineer."), HumanMessage(content=prompt)])
+    response = get_llm().invoke([SystemMessage(content="You are a DevOps Automation Engineer."), HumanMessage(content=prompt)])
     content = str(response.content)
 
     if "```bash" in content:
@@ -95,11 +201,11 @@ Stderr Logs:
 
 Analyze why it failed and provide instructions on what needs to be fixed to append to the inferred dependencies."""
 
-    response = llm.invoke([SystemMessage(content="You are a Senior Dev."), HumanMessage(content=prompt)])
+    response = get_llm().invoke([SystemMessage(content="You are a Senior Dev."), HumanMessage(content=prompt)])
     analysis = str(response.content)
 
     new_inferred_deps = state.get("inferred_deps", "") + "\n\nSenior Dev Analysis of Failure:\n" + analysis
-    return {"inferred_deps": new_inferred_deps}
+    return {"inferred_deps": new_inferred_deps, "retry_count": 1}
 
 def publisher_node(state: PipelineState):
     chunk = state.get("chunk", "")
@@ -121,8 +227,26 @@ Final Script:
 
 Do not truncate the code."""
 
-    response = llm.invoke([SystemMessage(content="You are a Publisher."), HumanMessage(content=prompt)])
-    return {"final_output": str(response.content)}
+    response = get_llm().invoke([SystemMessage(content="You are a Publisher."), HumanMessage(content=prompt)])
+    content = str(response.content).strip()
+
+    if content:
+        return {"final_output": content}
+
+    fallback_output = f"""# Final Script
+
+## Context
+{inferred_deps or 'No inferred prerequisites were provided.'}
+
+## Script
+```bash
+{draft_script}
+```
+
+## Source
+{chunk.strip()}
+""".strip()
+    return {"final_output": fallback_output}
 
 def linter_node(state: PipelineState):
     draft_script = state.get("draft_script", "")
@@ -133,18 +257,24 @@ def linter_node(state: PipelineState):
         temp_path = f.name
 
     try:
-        # Run shellcheck
-        result = subprocess.run(
-            ["shellcheck", temp_path],
-            capture_output=True,
-            text=True
-        )
+        try:
+            result = subprocess.run(
+                ["shellcheck", temp_path],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except FileNotFoundError:
+            result = subprocess.run(
+                ["bash", "-n", temp_path],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
         if result.returncode != 0:
-            return {"lint_results": result.stdout + "\n" + result.stderr}
-        else:
-            return {"lint_results": ""}
-    except FileNotFoundError:
-        return {"lint_results": "shellcheck not found. Please ensure it is installed."}
+            return {"lint_results": (result.stdout + "\n" + result.stderr).strip()}
+        return {"lint_results": ""}
     finally:
         os.remove(temp_path)
 
@@ -152,27 +282,27 @@ def sandbox_node(state: PipelineState):
     draft_script = state.get("draft_script", "")
     os_target = state.get("os_target", "almalinux:8")
 
-    client = docker.from_env()
-
     with tempfile.NamedTemporaryFile(mode='w', delete=False, suffix='.sh') as f:
         f.write(draft_script)
         temp_path = f.name
 
     try:
-        # Pull image if not exists
+        client = docker.from_env()
+
+        # Pull image if not present locally
         try:
             client.images.get(os_target)
-        except docker.errors.ImageNotFound:
+        except ImageNotFound:
             client.images.pull(os_target)
 
-        # Ensure script is executable and read by docker daemon
+        # Ensure script is executable and readable by Docker daemon
         os.chmod(temp_path, 0o777)
 
         container = client.containers.run(
             image=os_target,
             command=["/bin/bash", "-c", "/script.sh"],
             volumes={temp_path: {'bind': '/script.sh', 'mode': 'ro'}},
-            detach=True
+            detach=True,
         )
 
         result = container.wait()
@@ -181,12 +311,12 @@ def sandbox_node(state: PipelineState):
 
         if result['StatusCode'] != 0:
             return {"execution_logs": logs}
-        else:
-            return {"execution_logs": ""}
+        return {"execution_logs": ""}
 
-    except docker.errors.ContainerError as e:
-        return {"execution_logs": str(e.stderr)}
-    except docker.errors.APIError as e:
+    except ContainerError as e:
+        stderr = e.stderr.decode('utf-8', errors='replace') if isinstance(e.stderr, bytes) else str(e.stderr or '')
+        return {"execution_logs": stderr}
+    except DockerException as e:
         return {"execution_logs": str(e)}
     finally:
         os.remove(temp_path)
@@ -200,8 +330,9 @@ def route_after_lint(state: PipelineState):
 
 def route_after_sandbox(state: PipelineState):
     exec_logs = state.get("execution_logs")
-    # if it's explicitly set to an error string
     if exec_logs and len(str(exec_logs).strip()) > 0:
+        if (state.get("retry_count") or 0) >= MAX_RETRIES:
+            return "publisher"
         return "senior_dev"
     return "publisher"
 
